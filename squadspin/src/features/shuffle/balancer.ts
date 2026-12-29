@@ -1,21 +1,23 @@
 export type CourtPosition = {
     zone: number
     label: string
+    abbr: string
     isLibero?: boolean
 }
 
 export const BASE_COURT_POSITIONS: readonly CourtPosition[] = [
-    { zone: 1, label: 'Middle 1' },
-    { zone: 2, label: 'Setter' },
-    { zone: 3, label: 'Power 1' },
-    { zone: 4, label: 'Middle 2' },
-    { zone: 5, label: 'Right Side' },
-    { zone: 6, label: 'Power 2' },
+    { zone: 1, label: 'Middle 1', abbr: 'M1' },
+    { zone: 2, label: 'Setter', abbr: 'S' },
+    { zone: 3, label: 'Power 1', abbr: 'P1' },
+    { zone: 4, label: 'Middle 2', abbr: 'M2' },
+    { zone: 5, label: 'Right Side', abbr: 'Opp' },
+    { zone: 6, label: 'Power 2', abbr: 'P2' },
 ]
 
 export const LIBERO_COURT_POSITION: CourtPosition = {
     zone: 7,
     label: 'Libero',
+    abbr: 'L',
     isLibero: true,
 }
 
@@ -23,6 +25,11 @@ export function getCourtPositions(includeLibero = false): CourtPosition[] {
     return includeLibero
         ? [...BASE_COURT_POSITIONS, LIBERO_COURT_POSITION]
         : [...BASE_COURT_POSITIONS]
+}
+
+export function getZoneBadge(zone: number): string {
+    if (zone === LIBERO_COURT_POSITION.zone) return LIBERO_COURT_POSITION.abbr
+    return BASE_COURT_POSITIONS.find((p) => p.zone === zone)?.abbr ?? `Z${zone}`
 }
 
 export type RosterCandidate = {
@@ -48,6 +55,12 @@ export type LineupSlot = {
     name: string
     isFemale: boolean
     isSub: boolean
+}
+
+export type SavedRosterInput = {
+    player_id: string
+    position: string | null
+    is_sub: boolean
 }
 
 export type BalanceOptions = {
@@ -274,6 +287,66 @@ export function balanceTeams(
 }
 
 /**
+ * Hydrates saved game_roster rows onto a team's slots while preserving each
+ * slot's fixed zone/position and avoiding duplicate player assignments.
+ */
+export function hydrateTeamSlotsFromRows(
+    baseSlots: readonly LineupSlot[],
+    savedRows: readonly SavedRosterInput[],
+    candidates: readonly RosterCandidate[]
+): LineupSlot[] {
+    if (baseSlots.length === 0 || savedRows.length === 0) {
+        return baseSlots.map((s) => ({ ...s }))
+    }
+
+    const candByPlayer = new Map(candidates.map((c) => [c.playerId, c]))
+    const usedRowIndexes = new Set<number>()
+    const usedPlayerIds = new Set<string>()
+
+    const applyRow = (slot: LineupSlot, row: SavedRosterInput): LineupSlot => {
+        const cand = candByPlayer.get(row.player_id)
+        usedPlayerIds.add(row.player_id)
+        return {
+            ...slot,
+            isGhost: false,
+            isAvailable: true,
+            participantId: cand?.participantId ?? slot.participantId ?? null,
+            playerId: row.player_id,
+            name: cand?.name ?? 'Saved Player',
+            position: slot.position, // keep court slot's canonical position
+            isFemale: cand?.isFemale ?? false,
+            isSub: row.is_sub,
+        }
+    }
+
+    // Pass 1: anchor saved rows to their matching court position label.
+    const afterPosition = baseSlots.map((slot) => {
+        const idx = savedRows.findIndex(
+            (r, i) =>
+                !usedRowIndexes.has(i) &&
+                !usedPlayerIds.has(r.player_id) &&
+                r.position &&
+                r.position.toLowerCase() === slot.position.toLowerCase()
+        )
+        if (idx === -1) return slot
+        usedRowIndexes.add(idx)
+        return applyRow(slot, savedRows[idx])
+    })
+
+    // Pass 2: fill any remaining open slots with leftover saved rows.
+    const leftovers = savedRows.filter(
+        (r, i) => !usedRowIndexes.has(i) && !usedPlayerIds.has(r.player_id)
+    )
+    let leftoverIdx = 0
+
+    return afterPosition.map((slot) => {
+        if (!slot.isGhost && slot.playerId) return slot
+        if (leftoverIdx >= leftovers.length) return slot
+        return applyRow(slot, leftovers[leftoverIdx++])
+    })
+}
+
+/**
  * Swaps occupants between two slots (same team or cross-team) while keeping
  * each slot's court zone, position label, and libero flag anchored in place.
  */
@@ -397,7 +470,8 @@ export function formatLineupForChat(
 ): string {
     const sections = Object.entries(slotsByTeam).map(([teamId, slots]) => {
         const label = teamLabelsById[teamId] ?? teamId
-        const lines = slots.map((s) => {
+        const ordered = [...slots].sort((a, b) => a.zone - b.zone)
+        const lines = ordered.map((s) => {
             const tags = [
                 s.isGhost ? 'Unnamed Sub' : null,
                 !s.isGhost && s.isSub ? 'Sub' : null,

@@ -8,6 +8,16 @@ import type { GameRow, ParticipantRow, SeasonGroup, Team } from './features/setu
 import { supabase } from './lib/supabase'
 import { AuthPage } from './pages/AuthPage'
 import { SchedulePanel } from './features/games/SchedulePanel'
+import { GameDetailPage } from './pages/GameDetailPage'
+
+function toLocalDateKey(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 10)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
 
 function OverviewHome() {
   const { user, loading: authLoading } = useAuth()
@@ -90,10 +100,10 @@ function OverviewHome() {
       const loadedGames = (gameRes.data ?? []) as GameRow[]
       setGames(loadedGames)
       setSelectedDateKey((prev) => {
-        if (prev && loadedGames.some((g) => g.game_date.slice(0, 10) === prev)) {
+        if (prev && loadedGames.some((g) => toLocalDateKey(g.game_date) === prev)) {
           return prev
         }
-        return loadedGames[0]?.game_date.slice(0, 10) ?? null
+        return loadedGames[0] ? toLocalDateKey(loadedGames[0].game_date) : null
       })
     }
 
@@ -107,18 +117,24 @@ function OverviewHome() {
   const activeGroup = groups.find((g) => g.id === selectedGroupId) ?? null
 
   if (selectedGame && activeGroup) {
+    const selectedDayKey = toLocalDateKey(selectedGame.game_date)
+    const dayGames = games.filter((g) => toLocalDateKey(g.game_date) === selectedDayKey)
+
     return (
       <main className="mx-auto min-h-screen max-w-2xl px-4 py-8 text-white">
-        <button
-          type="button"
-          onClick={() => setSelectedGame(null)}
-          className="mb-4 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800"
-        >
-          &lt; Back to Season
-        </button>
-        <pre className="rounded-xl border border-slate-800 bg-slate-950 p-4 text-xs text-slate-300">
-          {JSON.stringify(selectedGame, null, 2)}
-        </pre>
+        <GameDetailPage
+          game={selectedGame}
+          dayGames={dayGames}
+          teams={teams}
+          participants={participants}
+          canEdit={Boolean(user)}
+          onBack={() => {
+            setSelectedDateKey(selectedDayKey)
+            setSelectedGame(null)
+          }}
+          onSelectGame={(nextGame) => setSelectedGame(nextGame)}
+          onSaved={() => void loadData(selectedGroupId)}
+        />
       </main>
     )
   }

@@ -5,6 +5,8 @@ import {
     formatLineupForChat,
     getCourtPositions,
     getFemaleWarnings,
+    getZoneBadge,
+    hydrateTeamSlotsFromRows,
     setSlotAttendance,
     swapLineupSlots,
     type LineupSlot,
@@ -45,15 +47,11 @@ function toLocalDateKey(iso: string): string {
     return `${y}-${m}-${d}`
 }
 
-const ROTATION_6_ORDER = [
+const ROTATION_6_ZONES = [
     // Front row (net side)
-    { zone: 4, abbr: 'M2' },
-    { zone: 6, abbr: 'P2' },
-    { zone: 2, abbr: 'S' },
+    4, 6, 2,
     // Back row
-    { zone: 5, abbr: 'Opp' },
-    { zone: 3, abbr: 'P1' },
-    { zone: 1, abbr: 'M1' },
+    5, 3, 1,
 ] as const
 
 export function ShufflePanel({
@@ -188,6 +186,7 @@ export function ShufflePanel({
 
         const dateKey = currentBucket.dateKey
         const gameIds = currentBucket.dayGames.map((g) => g.id)
+        const gameById = new Map(currentBucket.dayGames.map((g) => [g.id, g]))
 
         void loadRostersForGames(gameIds).then(({ data, error }) => {
             if (cancelled) return
@@ -210,47 +209,33 @@ export function ShufflePanel({
                     return { ...prev, [dateKey]: baseSlots }
                 }
 
-                // Map saved game_roster rows onto team slots (players in saved roster stay active).
-                const playerToTeam = new Map<string, string>()
-                const savedByPlayer = new Map<string, GameRosterRow>()
-                for (const game of currentBucket.dayGames) {
-                    for (const r of grouped[game.id] ?? []) {
-                        savedByPlayer.set(r.player_id, r)
-                        if (game.team_id && !playerToTeam.has(r.player_id)) {
-                            playerToTeam.set(r.player_id, game.team_id)
-                        }
+                // Group saved rows by explicit team_id, deduplicating by player_id.
+                const savedByTeam = new Map<string, Map<string, GameRosterRow>>()
+                for (const row of data) {
+                    const fallbackTeamId = gameById.get(row.game_id)?.team_id ?? null
+                    const resolvedTeamId = row.team_id ?? fallbackTeamId
+                    if (!resolvedTeamId) continue
+
+                    let teamMap = savedByTeam.get(resolvedTeamId)
+                    if (!teamMap) {
+                        teamMap = new Map()
+                        savedByTeam.set(resolvedTeamId, teamMap)
                     }
+                    teamMap.set(row.player_id, row)
                 }
 
                 const hydrated: Record<string, LineupSlot[]> = {}
+
                 for (const team of teams) {
                     const existing = baseSlots[team.id] ?? []
-                    const teamSaved = Array.from(savedByPlayer.values()).filter(
-                        (r) => playerToTeam.get(r.player_id) === team.id
-                    )
-
-                    if (teamSaved.length === 0) {
+                    const teamSavedMap = savedByTeam.get(team.id)
+                    if (!teamSavedMap || teamSavedMap.size === 0) {
                         hydrated[team.id] = existing
                         continue
                     }
 
-                    const candByPlayer = new Map(candidates.map((c) => [c.playerId, c]))
-                    hydrated[team.id] = existing.map((slot, idx) => {
-                        const row = teamSaved[idx]
-                        if (!row) return slot
-                        const cand = candByPlayer.get(row.player_id)
-                        return {
-                            ...slot,
-                            isGhost: false,
-                            isAvailable: true,
-                            participantId: cand?.participantId ?? null,
-                            playerId: row.player_id,
-                            name: cand?.name ?? 'Saved Player',
-                            position: row.position ?? slot.position,
-                            isFemale: cand?.isFemale ?? false,
-                            isSub: row.is_sub,
-                        }
-                    })
+                    const savedRows = Array.from(teamSavedMap.values())
+                    hydrated[team.id] = hydrateTeamSlotsFromRows(existing, savedRows, candidates)
                 }
 
                 return { ...prev, [dateKey]: hydrated }
@@ -297,7 +282,7 @@ export function ShufflePanel({
                 for (const [teamId, list] of Object.entries(prev)) {
                     next[teamId] = list.map((slot) => {
                         if (slot.participantId !== participantId) return slot
-                        const courtPos = getCourtPositions(false)[slot.zone - 1]
+                        const courtPos = getCourtPositions(false).find((p) => p.zone === slot.zone)
                         return {
                             ...slot,
                             isGhost: true,
@@ -509,8 +494,8 @@ export function ShufflePanel({
                                 <h3 className="text-base font-bold text-white">{team.name}</h3>
                                 <span
                                     className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${meetsFemaleRule
-                                        ? 'bg-emerald-500/15 text-emerald-300'
-                                        : 'bg-amber-500/20 text-amber-300'
+                                            ? 'bg-emerald-500/15 text-emerald-300'
+                                            : 'bg-amber-500/20 text-amber-300'
                                         }`}
                                 >
                                     2♀ Min: {femaleCount}/2
@@ -533,120 +518,118 @@ export function ShufflePanel({
                                         )}
 
                                         <div className="grid grid-cols-3 gap-2">
-                                            {ROTATION_6_ORDER.slice(rowStart, rowStart + 3).map(
-                                                ({ zone, abbr }) => {
-                                                    const slot = slots.find((s) => s.zone === zone)
-                                                    if (!slot) return null
+                                            {ROTATION_6_ZONES.slice(rowStart, rowStart + 3).map((zone) => {
+                                                const abbr = getZoneBadge(zone)
+                                                const slot = slots.find((s) => s.zone === zone)
+                                                if (!slot) return null
 
-                                                    const isSelected = selectedSlotId === slot.slotId
-                                                    const isReplacing = replacingSlotId === slot.slotId
-                                                    const isSetter = zone === 2
+                                                const isSelected = selectedSlotId === slot.slotId
+                                                const isReplacing = replacingSlotId === slot.slotId
+                                                const isSetter = zone === 2
 
-                                                    return (
-                                                        <div
-                                                            key={slot.slotId}
-                                                            className={`flex flex-col justify-between rounded-xl border p-2.5 transition ${isSelected
+                                                return (
+                                                    <div
+                                                        key={slot.slotId}
+                                                        className={`flex flex-col justify-between rounded-xl border p-2.5 transition ${isSelected
                                                                 ? 'border-sky-400 bg-sky-500/15 ring-1 ring-sky-400'
                                                                 : slot.isGhost
                                                                     ? 'border-dashed border-amber-500/40 bg-slate-900/60'
                                                                     : isSetter
                                                                         ? 'border-sky-500/50 bg-sky-950/30'
                                                                         : 'border-slate-800 bg-slate-900'
-                                                                }`}
+                                                            }`}
+                                                    >
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleSlotTap(slot)}
+                                                            className="min-w-0 text-left"
                                                         >
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => handleSlotTap(slot)}
-                                                                className="min-w-0 text-left"
-                                                            >
-                                                                <div className="flex items-center justify-between gap-1">
-                                                                    <span
-                                                                        className={`inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 text-[10px] font-bold ${isSetter
+                                                            <div className="flex items-center justify-between gap-1">
+                                                                <span
+                                                                    className={`inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 text-[10px] font-bold ${isSetter
                                                                             ? 'bg-sky-500 text-slate-950'
                                                                             : 'bg-slate-800 text-slate-300'
-                                                                            }`}
-                                                                    >
-                                                                        {abbr}
-                                                                    </span>
-                                                                    <span className="truncate text-[10px] font-medium uppercase tracking-wide text-slate-400">
-                                                                        {slot.position}
-                                                                    </span>
-                                                                </div>
+                                                                        }`}
+                                                                >
+                                                                    {abbr}
+                                                                </span>
+                                                                <span className="truncate text-[10px] font-medium uppercase tracking-wide text-slate-400">
+                                                                    {slot.position}
+                                                                </span>
+                                                            </div>
 
-                                                                <div className="mt-2 flex flex-wrap items-center gap-1 text-xs font-medium text-white sm:text-sm">
-                                                                    <span
-                                                                        className={`truncate ${slot.isGhost
+                                                            <div className="mt-2 flex flex-wrap items-center gap-1 text-xs font-medium text-white sm:text-sm">
+                                                                <span
+                                                                    className={`truncate ${slot.isGhost
                                                                             ? 'italic text-amber-300'
                                                                             : ''
-                                                                            }`}
-                                                                    >
-                                                                        {slot.name}
-                                                                    </span>
-                                                                    {!slot.isGhost && slot.isFemale && (
-                                                                        <span className="rounded bg-pink-500/15 px-1.5 py-0.5 text-[10px] text-pink-300">
-                                                                            F
-                                                                        </span>
-                                                                    )}
-                                                                    {!slot.isGhost && slot.isSub && (
-                                                                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
-                                                                            Sub
-                                                                        </span>
-                                                                    )}
-                                                                </div>
-                                                            </button>
-
-                                                            {canEdit && (
-                                                                <button
-                                                                    type="button"
-                                                                    onClick={() => handleToggleSlotOut(slot)}
-                                                                    className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-300 hover:border-slate-500 hover:text-white"
+                                                                        }`}
                                                                 >
-                                                                    {slot.isGhost ? 'Pick Sub' : 'Out'}
-                                                                </button>
-                                                            )}
+                                                                    {slot.name}
+                                                                </span>
+                                                                {!slot.isGhost && slot.isFemale && (
+                                                                    <span className="rounded bg-pink-500/15 px-1.5 py-0.5 text-[10px] text-pink-300">
+                                                                        F
+                                                                    </span>
+                                                                )}
+                                                                {!slot.isGhost && slot.isSub && (
+                                                                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                                                        Sub
+                                                                    </span>
+                                                                )}
+                                                            </div>
+                                                        </button>
 
-                                                            {isReplacing && (
-                                                                <div className="mt-2 space-y-1.5 border-t border-slate-800 pt-2">
-                                                                    <div className="flex items-center justify-between text-[10px] text-slate-400">
-                                                                        <span>Replace</span>
-                                                                        <button
-                                                                            type="button"
-                                                                            onClick={() => setReplacingSlotId(null)}
-                                                                            className="text-sky-400 hover:underline"
-                                                                        >
-                                                                            Close
-                                                                        </button>
-                                                                    </div>
-                                                                    {availableReplacements.length === 0 ? (
-                                                                        <p className="text-[11px] text-slate-500">
-                                                                            None available
-                                                                        </p>
-                                                                    ) : (
-                                                                        <div className="flex flex-col gap-1">
-                                                                            {availableReplacements.map((cand) => (
-                                                                                <button
-                                                                                    key={cand.participantId}
-                                                                                    type="button"
-                                                                                    onClick={() =>
-                                                                                        handlePickReplacement(
-                                                                                            slot.slotId,
-                                                                                            cand
-                                                                                        )
-                                                                                    }
-                                                                                    className="truncate rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-left text-[11px] text-white hover:border-sky-400"
-                                                                                >
-                                                                                    {cand.name}
-                                                                                    {cand.isSub ? ' (Sub)' : ''}
-                                                                                </button>
-                                                                            ))}
-                                                                        </div>
-                                                                    )}
+                                                        {canEdit && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => handleToggleSlotOut(slot)}
+                                                                className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-300 hover:border-slate-500 hover:text-white"
+                                                            >
+                                                                {slot.isGhost ? 'Pick Sub' : 'Out'}
+                                                            </button>
+                                                        )}
+
+                                                        {isReplacing && (
+                                                            <div className="mt-2 space-y-1.5 border-t border-slate-800 pt-2">
+                                                                <div className="flex items-center justify-between text-[10px] text-slate-400">
+                                                                    <span>Replace</span>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => setReplacingSlotId(null)}
+                                                                        className="text-sky-400 hover:underline"
+                                                                    >
+                                                                        Close
+                                                                    </button>
                                                                 </div>
-                                                            )}
-                                                        </div>
-                                                    )
-                                                }
-                                            )}
+                                                                {availableReplacements.length === 0 ? (
+                                                                    <p className="text-[11px] text-slate-500">
+                                                                        None available
+                                                                    </p>
+                                                                ) : (
+                                                                    <div className="flex flex-col gap-1">
+                                                                        {availableReplacements.map((cand) => (
+                                                                            <button
+                                                                                key={cand.participantId}
+                                                                                type="button"
+                                                                                onClick={() =>
+                                                                                    handlePickReplacement(
+                                                                                        slot.slotId,
+                                                                                        cand
+                                                                                    )
+                                                                                }
+                                                                                className="truncate rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-left text-[11px] text-white hover:border-sky-400"
+                                                                            >
+                                                                                {cand.name}
+                                                                            </button>
+                                                                        ))}
+                                                                    </div>
+                                                                )}
+                                                            </div>
+                                                        )}
+                                                    </div>
+                                                )
+                                            })}
                                         </div>
                                     </div>
                                 ))}
@@ -656,76 +639,71 @@ export function ShufflePanel({
                 })}
             </div>
 
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                <RosterToggleCard
-                    title={`Regulars (${regulars.length})`}
-                    items={regulars}
-                    canEdit={canEdit}
-                    onToggle={toggleParticipant}
-                />
-                <RosterToggleCard
-                    title={`Subs (${subs.length})`}
-                    items={subs}
-                    canEdit={canEdit}
-                    onToggle={toggleParticipant}
-                />
-            </div>
-        </section>
-    )
-}
+            {canEdit && (regulars.length > 0 || subs.length > 0) && (
+                <div className="grid gap-4 sm:grid-cols-2">
+                    <div className="rounded-2xl border border-slate-800 bg-slate-950 p-4">
+                        <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                            Regulars ({regulars.length})
+                        </h3>
+                        <ul className="divide-y divide-slate-800/80 text-xs">
+                            {regulars.map((c) => {
+                                const active = checkedInIds[c.participantId] ?? true
+                                return (
+                                    <li
+                                        key={c.participantId}
+                                        className="flex items-center justify-between py-2"
+                                    >
+                                        <span className={active ? 'text-white' : 'text-slate-500 line-through'}>
+                                            {c.name}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            onClick={() => toggleParticipant(c.participantId)}
+                                            className={`rounded-md border px-2 py-0.5 text-[11px] ${active
+                                                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                                    : 'border-slate-700 bg-slate-900 text-slate-400'
+                                                }`}
+                                        >
+                                            {active ? 'In' : 'Out'}
+                                        </button>
+                                    </li>
+                                )
+                            })}
+                        </ul>
+                    </div>
 
-function RosterToggleCard({
-    title,
-    items,
-    canEdit,
-    onToggle,
-}: {
-    title: string
-    items: RosterCandidate[]
-    canEdit: boolean
-    onToggle: (participantId: string) => void
-}) {
-    return (
-        <div className="rounded-2xl border border-slate-800 bg-slate-950 p-4">
-            <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                {title}
-            </h3>
-            {items.length === 0 ? (
-                <p className="text-sm text-slate-500">None in this group.</p>
-            ) : (
-                <ul className="divide-y divide-slate-800/80">
-                    {items.map((person) => (
-                        <li
-                            key={person.participantId}
-                            className="flex min-h-[44px] items-center justify-between gap-3 py-1.5"
-                        >
-                            <div className="flex items-center gap-2 text-sm">
-                                <span className="font-medium text-white">{person.name}</span>
-                                {person.isFemale && (
-                                    <span className="rounded bg-pink-500/15 px-1.5 py-0.5 text-[10px] text-pink-300">
-                                        F
-                                    </span>
-                                )}
-                            </div>
-
-                            <button
-                                type="button"
-                                role="switch"
-                                aria-checked={person.isCheckedIn}
-                                disabled={!canEdit}
-                                onClick={() => onToggle(person.participantId)}
-                                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition disabled:opacity-50 ${person.isCheckedIn ? 'bg-sky-500' : 'bg-slate-700'
-                                    }`}
-                            >
-                                <span
-                                    className={`inline-block h-5 w-5 transform rounded-full bg-slate-950 transition ${person.isCheckedIn ? 'translate-x-6' : 'translate-x-1'
-                                        }`}
-                                />
-                            </button>
-                        </li>
-                    ))}
-                </ul>
+                    <div className="rounded-2xl border border-slate-800 bg-slate-950 p-4">
+                        <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                            Subs ({subs.length})
+                        </h3>
+                        <ul className="divide-y divide-slate-800/80 text-xs">
+                            {subs.map((c) => {
+                                const active = checkedInIds[c.participantId] ?? true
+                                return (
+                                    <li
+                                        key={c.participantId}
+                                        className="flex items-center justify-between py-2"
+                                    >
+                                        <span className={active ? 'text-white' : 'text-slate-500 line-through'}>
+                                            {c.name}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            onClick={() => toggleParticipant(c.participantId)}
+                                            className={`rounded-md border px-2 py-0.5 text-[11px] ${active
+                                                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                                                    : 'border-slate-700 bg-slate-900 text-slate-400'
+                                                }`}
+                                        >
+                                            {active ? 'In' : 'Out'}
+                                        </button>
+                                    </li>
+                                )
+                            })}
+                        </ul>
+                    </div>
+                </div>
             )}
-        </div>
+        </section>
     )
 }

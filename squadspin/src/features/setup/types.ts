@@ -49,6 +49,7 @@ export type GameRosterRow = {
     player_id: string
     position: string | null
     is_sub: boolean
+    team_id: string | null
 }
 
 export type SetRow = {
