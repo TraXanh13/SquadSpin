@@ -4,9 +4,10 @@ import { useAuth } from './features/auth/useAuth'
 import { SetupPanel } from './features/setup/SetupPanel'
 import { ShufflePanel } from './features/shuffle/ShufflePanel'
 import { EditParticipantCard } from './features/setup/EditParticipantCard'
-import type { ParticipantRow, SeasonGroup, Team } from './features/setup/types'
+import type { GameRow, ParticipantRow, SeasonGroup, Team } from './features/setup/types'
 import { supabase } from './lib/supabase'
 import { AuthPage } from './pages/AuthPage'
+import { SchedulePanel } from './features/games/SchedulePanel'
 
 function OverviewHome() {
   const { user, loading: authLoading } = useAuth()
@@ -18,6 +19,9 @@ function OverviewHome() {
   const [loading, setLoading] = useState(true)
   const [showSetup, setShowSetup] = useState(false)
   const [editingParticipantId, setEditingParticipantId] = useState<string | null>(null)
+  const [games, setGames] = useState<GameRow[]>([])
+  const [selectedGame, setSelectedGame] = useState<GameRow | null>(null)
+  const [selectedDateKey, setSelectedDateKey] = useState<string | null>(null)
 
   const loadData = useCallback(async (preferredGroupId?: string | null) => {
     setDbError(null)
@@ -45,11 +49,13 @@ function OverviewHome() {
     if (!targetId) {
       setTeams([])
       setParticipants([])
+      setGames([])
+      setSelectedDateKey(null)
       setLoading(false)
       return
     }
 
-    const [teamRes, partRes] = await Promise.all([
+    const [teamRes, partRes, gameRes] = await Promise.all([
       supabase
         .from('teams')
         .select('id, season_group_id, name, description')
@@ -62,6 +68,14 @@ function OverviewHome() {
         )
         .eq('season_group_id', targetId)
         .order('created_at', { ascending: true }),
+      supabase
+        .from('games')
+        .select(
+          'id, season_group_id, game_date, court_num, game_num, team_id, opponent, is_internal, opponent_team_id'
+        )
+        .eq('season_group_id', targetId)
+        .order('game_date', { ascending: true })
+        .order('game_num', { ascending: true }),
     ])
 
     if (teamRes.error) setDbError(teamRes.error.message)
@@ -69,6 +83,19 @@ function OverviewHome() {
 
     if (partRes.error) setDbError(partRes.error.message)
     else setParticipants((partRes.data ?? []) as unknown as ParticipantRow[])
+
+    if (gameRes.error) {
+      setDbError(gameRes.error.message)
+    } else {
+      const loadedGames = (gameRes.data ?? []) as GameRow[]
+      setGames(loadedGames)
+      setSelectedDateKey((prev) => {
+        if (prev && loadedGames.some((g) => g.game_date.slice(0, 10) === prev)) {
+          return prev
+        }
+        return loadedGames[0]?.game_date.slice(0, 10) ?? null
+      })
+    }
 
     setLoading(false)
   }, [])
@@ -78,6 +105,23 @@ function OverviewHome() {
   }, [loadData, selectedGroupId])
 
   const activeGroup = groups.find((g) => g.id === selectedGroupId) ?? null
+
+  if (selectedGame && activeGroup) {
+    return (
+      <main className="mx-auto min-h-screen max-w-2xl px-4 py-8 text-white">
+        <button
+          type="button"
+          onClick={() => setSelectedGame(null)}
+          className="mb-4 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm text-slate-200 hover:bg-slate-800"
+        >
+          &lt; Back to Season
+        </button>
+        <pre className="rounded-xl border border-slate-800 bg-slate-950 p-4 text-xs text-slate-300">
+          {JSON.stringify(selectedGame, null, 2)}
+        </pre>
+      </main>
+    )
+  }
 
   return (
     <main className="mx-auto min-h-screen max-w-2xl px-4 py-8 text-white">
@@ -128,7 +172,11 @@ function OverviewHome() {
           <select
             id="group-select"
             value={selectedGroupId ?? ''}
-            onChange={(e) => setSelectedGroupId(e.target.value)}
+            onChange={(e) => {
+              setSelectedGame(null)
+              setSelectedDateKey(null)
+              setSelectedGroupId(e.target.value)
+            }}
             className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-white"
           >
             {groups.map((g) => (
@@ -248,18 +296,24 @@ function OverviewHome() {
             )}
           </section>
 
-          <section className="rounded-xl border border-slate-800 bg-slate-950 p-4">
-            <h2 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Roster ({participants.length})
-            </h2>
-            {/* ...existing roster list... */}
-          </section>
+          <SchedulePanel
+            seasonGroupId={activeGroup.id}
+            teams={teams}
+            games={games}
+            canEdit={Boolean(user)}
+            onChanged={() => void loadData(selectedGroupId)}
+            onSelectGame={(game) => setSelectedGame(game)}
+            selectedDateKey={selectedDateKey}
+            onSelectDate={(dateKey) => setSelectedDateKey(dateKey)}
+          />
 
-          {/* Add ShufflePanel right here */}
           <ShufflePanel
             groupName={activeGroup.name}
             teams={teams}
             participants={participants}
+            games={games}
+            selectedDateKey={selectedDateKey}
+            onSelectDate={(dateKey) => setSelectedDateKey(dateKey)}
             canEdit={Boolean(user)}
           />
         </div>

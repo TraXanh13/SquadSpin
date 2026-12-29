@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
-import type { ParticipantRow, Team } from '../setup/types'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
     assignReplacementToSlot,
     balanceTeams,
@@ -11,11 +10,16 @@ import {
     type LineupSlot,
     type RosterCandidate,
 } from './balancer'
+import type { GameRosterRow, GameRow, ParticipantRow, Team } from '../setup/types'
+import { loadRostersForGames, saveDayLineupsToGames } from '../games/gameRoster'
 
 type ShufflePanelProps = {
     groupName: string
     teams: Team[]
     participants: ParticipantRow[]
+    games: GameRow[]
+    selectedDateKey: string | null
+    onSelectDate: (dateKey: string) => void
     canEdit: boolean
 }
 
@@ -25,20 +29,78 @@ function formatPlayerName(row: ParticipantRow): string {
     return p.last_name ? `${p.first_name} ${p.last_name}` : p.first_name
 }
 
+function formatShortDateHeading(dateKey: string): string {
+    const [y, m, d] = dateKey.split('-').map(Number)
+    if (!y || !m || !d) return dateKey
+    const dt = new Date(y, m - 1, d)
+    return dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+}
+
+function toLocalDateKey(iso: string): string {
+    const dt = new Date(iso)
+    if (Number.isNaN(dt.getTime())) return iso.slice(0, 10)
+    const y = dt.getFullYear()
+    const m = String(dt.getMonth() + 1).padStart(2, '0')
+    const d = String(dt.getDate()).padStart(2, '0')
+    return `${y}-${m}-${d}`
+}
+
+const ROTATION_6_ORDER = [
+    // Front row (net side)
+    { zone: 4, abbr: 'M2' },
+    { zone: 6, abbr: 'P2' },
+    { zone: 2, abbr: 'S' },
+    // Back row
+    { zone: 5, abbr: 'Opp' },
+    { zone: 3, abbr: 'P1' },
+    { zone: 1, abbr: 'M1' },
+] as const
+
 export function ShufflePanel({
     groupName,
     teams,
     participants,
+    games,
+    selectedDateKey,
+    onSelectDate,
     canEdit,
 }: ShufflePanelProps) {
-    const [weekNumber, setWeekNumber] = useState(1)
     const [checkedInIds, setCheckedInIds] = useState<Record<string, boolean>>({})
-    const [slotsByTeam, setSlotsByTeam] = useState<Record<string, LineupSlot[]>>({})
+    const [lineupsByDate, setLineupsByDate] = useState<
+        Record<string, Record<string, LineupSlot[]>>
+    >({})
+    const [rosterByGameId, setRosterByGameId] = useState<Record<string, GameRosterRow[]>>({})
     const [selectedSlotId, setSelectedSlotId] = useState<string | null>(null)
     const [replacingSlotId, setReplacingSlotId] = useState<string | null>(null)
     const [copied, setCopied] = useState(false)
+    const [savingDay, setSavingDay] = useState(false)
+    const [saveStatus, setSaveStatus] = useState<string | null>(null)
 
-    // Default all enrolled participants to checked-in when the roster loads.
+    const dayBuckets = useMemo(() => {
+        const map = new Map<string, GameRow[]>()
+        for (const g of games) {
+            const key = toLocalDateKey(g.game_date)
+            const list = map.get(key) ?? []
+            list.push(g)
+            map.set(key, list)
+        }
+        return Array.from(map.entries())
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([dateKey, dayGames]) => ({ dateKey, dayGames }))
+    }, [games])
+
+    const activeIndex = useMemo(() => {
+        if (dayBuckets.length === 0) return 0
+        if (!selectedDateKey) return 0
+        const idx = dayBuckets.findIndex((b) => b.dateKey === selectedDateKey)
+        return idx >= 0 ? idx : 0
+    }, [dayBuckets, selectedDateKey])
+
+    const currentBucket = dayBuckets[activeIndex] ?? null
+    const activeDateKey = currentBucket?.dateKey ?? null
+    const canGoPrev = dayBuckets.length > 0 && activeIndex > 0
+    const canGoNext = dayBuckets.length > 0 && activeIndex < dayBuckets.length - 1
+
     useEffect(() => {
         setCheckedInIds((prev) => {
             const next: Record<string, boolean> = {}
@@ -74,26 +136,131 @@ export function ShufflePanel({
         [teams]
     )
 
-    function runShuffle(nextWeek = weekNumber) {
-        if (teamIds.length === 0) return
-        const result = balanceTeams(candidates, {
-            teamIds,
-            weekNumber: nextWeek,
-            minFemalesPerTeam: 2,
-            includeLibero: false,
-        })
-        setSlotsByTeam(result.slotsByTeam)
+    const slotsByTeam = useMemo(
+        () => (activeDateKey ? (lineupsByDate[activeDateKey] ?? {}) : {}),
+        [lineupsByDate, activeDateKey]
+    )
+
+    const updateActiveSlots = useCallback(
+        (updater: (prev: Record<string, LineupSlot[]>) => Record<string, LineupSlot[]>) => {
+            if (!activeDateKey) return
+            setLineupsByDate((prev) => ({
+                ...prev,
+                [activeDateKey]: updater(prev[activeDateKey] ?? {}),
+            }))
+        },
+        [activeDateKey]
+    )
+
+    const buildBalancedSlots = useCallback(
+        (weekSeed: number) => {
+            if (teamIds.length === 0) return {}
+            return balanceTeams(candidates, {
+                teamIds,
+                weekNumber: weekSeed,
+                minFemalesPerTeam: 2,
+                includeLibero: false,
+            }).slotsByTeam
+        },
+        [candidates, teamIds]
+    )
+
+    function handleShuffleActiveDay() {
+        if (!activeDateKey || teamIds.length === 0) return
+        const nextSlots = buildBalancedSlots(activeIndex + 1)
+        setLineupsByDate((prev) => ({ ...prev, [activeDateKey]: nextSlots }))
         setSelectedSlotId(null)
         setReplacingSlotId(null)
+        setSaveStatus(null)
     }
 
-    // Generate an initial lineup once teams and participants are available.
+    // Load saved game_roster rows for the selected day; fall back to a one-time draft if empty.
     useEffect(() => {
-        if (teamIds.length === 0 || candidates.length === 0) return
-        if (Object.keys(slotsByTeam).length > 0) return
-        runShuffle(weekNumber)
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [teamIds.join(','), candidates.length])
+        let cancelled = false
+        setSelectedSlotId(null)
+        setReplacingSlotId(null)
+        setSaveStatus(null)
+
+        if (!currentBucket || teamIds.length === 0 || candidates.length === 0) {
+            setRosterByGameId({})
+            return
+        }
+
+        const dateKey = currentBucket.dateKey
+        const gameIds = currentBucket.dayGames.map((g) => g.id)
+
+        void loadRostersForGames(gameIds).then(({ data, error }) => {
+            if (cancelled) return
+            if (error) {
+                setSaveStatus(error)
+                return
+            }
+
+            const grouped: Record<string, GameRosterRow[]> = {}
+            for (const row of data) {
+                ; (grouped[row.game_id] ??= []).push(row)
+            }
+            setRosterByGameId(grouped)
+
+            setLineupsByDate((prev) => {
+                if (prev[dateKey] && data.length === 0) return prev
+
+                const baseSlots = prev[dateKey] ?? buildBalancedSlots(activeIndex + 1)
+                if (data.length === 0) {
+                    return { ...prev, [dateKey]: baseSlots }
+                }
+
+                // Map saved game_roster rows onto team slots (players in saved roster stay active).
+                const playerToTeam = new Map<string, string>()
+                const savedByPlayer = new Map<string, GameRosterRow>()
+                for (const game of currentBucket.dayGames) {
+                    for (const r of grouped[game.id] ?? []) {
+                        savedByPlayer.set(r.player_id, r)
+                        if (game.team_id && !playerToTeam.has(r.player_id)) {
+                            playerToTeam.set(r.player_id, game.team_id)
+                        }
+                    }
+                }
+
+                const hydrated: Record<string, LineupSlot[]> = {}
+                for (const team of teams) {
+                    const existing = baseSlots[team.id] ?? []
+                    const teamSaved = Array.from(savedByPlayer.values()).filter(
+                        (r) => playerToTeam.get(r.player_id) === team.id
+                    )
+
+                    if (teamSaved.length === 0) {
+                        hydrated[team.id] = existing
+                        continue
+                    }
+
+                    const candByPlayer = new Map(candidates.map((c) => [c.playerId, c]))
+                    hydrated[team.id] = existing.map((slot, idx) => {
+                        const row = teamSaved[idx]
+                        if (!row) return slot
+                        const cand = candByPlayer.get(row.player_id)
+                        return {
+                            ...slot,
+                            isGhost: false,
+                            isAvailable: true,
+                            participantId: cand?.participantId ?? null,
+                            playerId: row.player_id,
+                            name: cand?.name ?? 'Saved Player',
+                            position: row.position ?? slot.position,
+                            isFemale: cand?.isFemale ?? false,
+                            isSub: row.is_sub,
+                        }
+                    })
+                }
+
+                return { ...prev, [dateKey]: hydrated }
+            })
+        })
+
+        return () => {
+            cancelled = true
+        }
+    }, [currentBucket, activeIndex, teamIds, candidates, teams, buildBalancedSlots])
 
     const { femaleCountsByTeam, warnings } = useMemo(
         () => getFemaleWarnings(slotsByTeam, 2),
@@ -111,20 +278,21 @@ export function ShufflePanel({
     }, [slotsByTeam])
 
     const availableReplacements = useMemo(
-        () => candidates.filter((c) => !assignedParticipantIds.has(c.participantId)),
+        () =>
+            candidates.filter(
+                (c) => c.isCheckedIn && !assignedParticipantIds.has(c.participantId)
+            ),
         [candidates, assignedParticipantIds]
     )
 
     function toggleParticipant(participantId: string) {
         if (!canEdit) return
-        const currentlyChecked = checkedInIds[participantId] ?? true
-        const nextChecked = !currentlyChecked
-
+        const nextChecked = !(checkedInIds[participantId] ?? true)
         setCheckedInIds((prev) => ({ ...prev, [participantId]: nextChecked }))
+        setSaveStatus(null)
 
-        // If toggled off, immediately turn their lineup slot into an Unnamed Sub.
         if (!nextChecked) {
-            setSlotsByTeam((prev) => {
+            updateActiveSlots((prev) => {
                 const next: Record<string, LineupSlot[]> = {}
                 for (const [teamId, list] of Object.entries(prev)) {
                     next[teamId] = list.map((slot) => {
@@ -158,8 +326,9 @@ export function ShufflePanel({
             setSelectedSlotId(null)
             return
         }
-        setSlotsByTeam((prev) => swapLineupSlots(prev, selectedSlotId, slot.slotId))
+        updateActiveSlots((prev) => swapLineupSlots(prev, selectedSlotId, slot.slotId))
         setSelectedSlotId(null)
+        setSaveStatus(null)
     }
 
     function handleToggleSlotOut(slot: LineupSlot) {
@@ -171,22 +340,52 @@ export function ShufflePanel({
         if (slot.participantId) {
             setCheckedInIds((prev) => ({ ...prev, [slot.participantId!]: false }))
         }
-        setSlotsByTeam((prev) => setSlotAttendance(prev, slot.slotId, false))
+        updateActiveSlots((prev) => setSlotAttendance(prev, slot.slotId, false))
         if (selectedSlotId === slot.slotId) setSelectedSlotId(null)
+        setSaveStatus(null)
     }
 
     function handlePickReplacement(slotId: string, candidate: RosterCandidate) {
         setCheckedInIds((prev) => ({ ...prev, [candidate.participantId]: true }))
-        setSlotsByTeam((prev) => assignReplacementToSlot(prev, slotId, candidate))
+        updateActiveSlots((prev) => assignReplacementToSlot(prev, slotId, candidate))
         setReplacingSlotId(null)
+        setSaveStatus(null)
+    }
+
+    async function handleSaveDayLineup() {
+        if (!currentBucket || !canEdit) return
+        setSavingDay(true)
+        setSaveStatus(null)
+
+        const { error } = await saveDayLineupsToGames(
+            currentBucket.dayGames,
+            slotsByTeam,
+            rosterByGameId
+        )
+
+        setSavingDay(false)
+        if (error) {
+            setSaveStatus(error)
+            return
+        }
+
+        const refreshed = await loadRostersForGames(currentBucket.dayGames.map((g) => g.id))
+        if (!refreshed.error) {
+            const grouped: Record<string, GameRosterRow[]> = {}
+            for (const row of refreshed.data) {
+                ; (grouped[row.game_id] ??= []).push(row)
+            }
+            setRosterByGameId(grouped)
+        }
+
+        setSaveStatus(`Saved ${formatShortDateHeading(currentBucket.dateKey)} lineup`)
     }
 
     async function handleCopyLineup() {
-        const text = formatLineupForChat(
-            `${groupName} • Week ${weekNumber}`,
-            teamLabelsById,
-            slotsByTeam
-        )
+        const label = currentBucket
+            ? `${groupName} • ${formatShortDateHeading(currentBucket.dateKey)}`
+            : groupName
+        const text = formatLineupForChat(label, teamLabelsById, slotsByTeam)
         await navigator.clipboard.writeText(text)
         setCopied(true)
         window.setTimeout(() => setCopied(false), 1800)
@@ -203,66 +402,85 @@ export function ShufflePanel({
 
     return (
         <section className="space-y-4">
-            {/* Header + Week Controls */}
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950 p-4">
-                <div className="flex items-center gap-2">
+            <div className="flex flex-col gap-3 rounded-2xl border border-slate-800 bg-slate-950 p-4 sm:grid sm:grid-cols-[1fr_auto_1fr] sm:items-center sm:gap-4">
+                <div className="hidden sm:block">
+                    {saveStatus && <p className="text-xs text-sky-300">{saveStatus}</p>}
+                </div>
+
+                <div className="flex items-center justify-center gap-3 text-center">
                     <button
                         type="button"
-                        onClick={() => {
-                            const next = Math.max(1, weekNumber - 1)
-                            setWeekNumber(next)
-                            if (canEdit) runShuffle(next)
-                        }}
-                        className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm hover:bg-slate-800"
+                        aria-label="Previous game day"
+                        disabled={!canGoPrev}
+                        onClick={() => onSelectDate(dayBuckets[activeIndex - 1].dateKey)}
+                        className="shrink-0 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm hover:bg-slate-800 disabled:opacity-40"
                     >
                         &lt;
                     </button>
-                    <div>
+
+                    <div className="whitespace-nowrap">
                         <h2 className="text-sm font-semibold text-white">
-                            Week {weekNumber} Lineups
+                            {currentBucket
+                                ? `${formatShortDateHeading(currentBucket.dateKey)} Lineups`
+                                : 'No Scheduled Dates'}
                         </h2>
-                        <p className="text-xs text-slate-400">
+                        <p className="text-xs leading-snug text-slate-400">
                             {selectedSlotId
-                                ? 'Tap another slot to swap occupants (court positions stay fixed)'
-                                : canEdit
-                                    ? 'Tap any two slots to swap across teams'
-                                    : 'Read-only view'}
+                                ? 'Tap another slot to swap'
+                                : currentBucket
+                                    ? `${currentBucket.dayGames.length} ${currentBucket.dayGames.length === 1 ? 'game' : 'games'
+                                    } share this lineup`
+                                    : canEdit
+                                        ? 'Add a game in Schedule first'
+                                        : 'Read-only view'}
                         </p>
                     </div>
+
                     <button
                         type="button"
-                        onClick={() => {
-                            const next = weekNumber + 1
-                            setWeekNumber(next)
-                            if (canEdit) runShuffle(next)
-                        }}
-                        className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm hover:bg-slate-800"
+                        aria-label="Next game day"
+                        disabled={!canGoNext}
+                        onClick={() => onSelectDate(dayBuckets[activeIndex + 1].dateKey)}
+                        className="shrink-0 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm hover:bg-slate-800 disabled:opacity-40"
                     >
                         &gt;
                     </button>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex shrink-0 flex-wrap items-center justify-center gap-2 sm:justify-end">
                     <button
                         type="button"
                         onClick={() => void handleCopyLineup()}
-                        className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                        className="whitespace-nowrap rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
                     >
                         {copied ? 'Copied!' : 'Copy Lineup'}
                     </button>
-                    {canEdit && (
-                        <button
-                            type="button"
-                            onClick={() => runShuffle(weekNumber)}
-                            className="rounded-lg bg-amber-400 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300"
-                        >
-                            Shuffle Teams
-                        </button>
+                    {canEdit && currentBucket && (
+                        <>
+                            <button
+                                type="button"
+                                onClick={handleShuffleActiveDay}
+                                className="whitespace-nowrap rounded-lg bg-amber-400 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-amber-300"
+                            >
+                                Shuffle Teams
+                            </button>
+                            <button
+                                type="button"
+                                disabled={savingDay}
+                                onClick={() => void handleSaveDayLineup()}
+                                className="whitespace-nowrap rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+                            >
+                                {savingDay ? 'Saving...' : 'Save Day'}
+                            </button>
+                        </>
                     )}
                 </div>
             </div>
 
-            {/* 2-Female Minimum Warnings */}
+            {saveStatus && (
+                <p className="text-center text-xs text-sky-300 sm:hidden">{saveStatus}</p>
+            )}
+
             {warnings.length > 0 && (
                 <div className="space-y-1.5">
                     {warnings.map((w) => (
@@ -276,7 +494,6 @@ export function ShufflePanel({
                 </div>
             )}
 
-            {/* Stacked Team Lineup Cards (Wireframe A) */}
             <div className="space-y-4">
                 {teams.map((team) => {
                     const slots = slotsByTeam[team.id] ?? []
@@ -292,115 +509,153 @@ export function ShufflePanel({
                                 <h3 className="text-base font-bold text-white">{team.name}</h3>
                                 <span
                                     className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${meetsFemaleRule
-                                            ? 'bg-emerald-500/15 text-emerald-300'
-                                            : 'bg-amber-500/20 text-amber-300'
+                                        ? 'bg-emerald-500/15 text-emerald-300'
+                                        : 'bg-amber-500/20 text-amber-300'
                                         }`}
                                 >
                                     2♀ Min: {femaleCount}/2
                                 </span>
                             </div>
 
-                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                                {slots.map((slot) => {
-                                    const isSelected = selectedSlotId === slot.slotId
-                                    const isReplacing = replacingSlotId === slot.slotId
+                            <div className="rounded-xl border border-slate-700/80 bg-slate-900/40 p-3">
+                                <div className="mb-3 flex items-center gap-2">
+                                    <div className="h-0.5 flex-1 bg-slate-500/70" />
+                                    <span className="text-[10px] font-semibold uppercase tracking-widest text-slate-400">
+                                        Net
+                                    </span>
+                                    <div className="h-0.5 flex-1 bg-slate-500/70" />
+                                </div>
 
-                                    return (
-                                        <div
-                                            key={slot.slotId}
-                                            className={`rounded-xl border p-2.5 transition ${isSelected
-                                                    ? 'border-sky-400 bg-sky-500/15 ring-1 ring-sky-400'
-                                                    : slot.isGhost
-                                                        ? 'border-dashed border-amber-500/40 bg-slate-900/60'
-                                                        : 'border-slate-800 bg-slate-900'
-                                                }`}
-                                        >
-                                            <div className="flex items-center justify-between gap-2">
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleSlotTap(slot)}
-                                                    className="min-w-0 flex-1 text-left"
-                                                >
-                                                    <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                                                        {slot.zone} · {slot.position}
-                                                    </div>
-                                                    <div className="mt-0.5 flex items-center gap-1.5 truncate text-sm font-medium text-white">
-                                                        <span
-                                                            className={
-                                                                slot.isGhost ? 'italic text-amber-300' : ''
-                                                            }
+                                {([0, 3] as const).map((rowStart) => (
+                                    <div key={rowStart}>
+                                        {rowStart === 3 && (
+                                            <div className="my-3 border-t border-dashed border-slate-600/70" />
+                                        )}
+
+                                        <div className="grid grid-cols-3 gap-2">
+                                            {ROTATION_6_ORDER.slice(rowStart, rowStart + 3).map(
+                                                ({ zone, abbr }) => {
+                                                    const slot = slots.find((s) => s.zone === zone)
+                                                    if (!slot) return null
+
+                                                    const isSelected = selectedSlotId === slot.slotId
+                                                    const isReplacing = replacingSlotId === slot.slotId
+                                                    const isSetter = zone === 2
+
+                                                    return (
+                                                        <div
+                                                            key={slot.slotId}
+                                                            className={`flex flex-col justify-between rounded-xl border p-2.5 transition ${isSelected
+                                                                ? 'border-sky-400 bg-sky-500/15 ring-1 ring-sky-400'
+                                                                : slot.isGhost
+                                                                    ? 'border-dashed border-amber-500/40 bg-slate-900/60'
+                                                                    : isSetter
+                                                                        ? 'border-sky-500/50 bg-sky-950/30'
+                                                                        : 'border-slate-800 bg-slate-900'
+                                                                }`}
                                                         >
-                                                            {slot.name}
-                                                        </span>
-                                                        {!slot.isGhost && slot.isFemale && (
-                                                            <span className="rounded bg-pink-500/15 px-1.5 py-0.2 text-[10px] text-pink-300">
-                                                                F
-                                                            </span>
-                                                        )}
-                                                        {!slot.isGhost && slot.isSub && (
-                                                            <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] text-amber-300">
-                                                                Sub
-                                                            </span>
-                                                        )}
-                                                    </div>
-                                                </button>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => handleSlotTap(slot)}
+                                                                className="min-w-0 text-left"
+                                                            >
+                                                                <div className="flex items-center justify-between gap-1">
+                                                                    <span
+                                                                        className={`inline-flex h-6 min-w-6 items-center justify-center rounded-full px-1.5 text-[10px] font-bold ${isSetter
+                                                                            ? 'bg-sky-500 text-slate-950'
+                                                                            : 'bg-slate-800 text-slate-300'
+                                                                            }`}
+                                                                    >
+                                                                        {abbr}
+                                                                    </span>
+                                                                    <span className="truncate text-[10px] font-medium uppercase tracking-wide text-slate-400">
+                                                                        {slot.position}
+                                                                    </span>
+                                                                </div>
 
-                                                {canEdit && (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => handleToggleSlotOut(slot)}
-                                                        className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300 hover:border-slate-500 hover:text-white"
-                                                    >
-                                                        {slot.isGhost ? 'Pick Sub' : 'Out'}
-                                                    </button>
-                                                )}
-                                            </div>
+                                                                <div className="mt-2 flex flex-wrap items-center gap-1 text-xs font-medium text-white sm:text-sm">
+                                                                    <span
+                                                                        className={`truncate ${slot.isGhost
+                                                                            ? 'italic text-amber-300'
+                                                                            : ''
+                                                                            }`}
+                                                                    >
+                                                                        {slot.name}
+                                                                    </span>
+                                                                    {!slot.isGhost && slot.isFemale && (
+                                                                        <span className="rounded bg-pink-500/15 px-1.5 py-0.5 text-[10px] text-pink-300">
+                                                                            F
+                                                                        </span>
+                                                                    )}
+                                                                    {!slot.isGhost && slot.isSub && (
+                                                                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                                                            Sub
+                                                                        </span>
+                                                                    )}
+                                                                </div>
+                                                            </button>
 
-                                            {isReplacing && (
-                                                <div className="mt-2.5 space-y-1.5 border-t border-slate-800 pt-2">
-                                                    <div className="flex items-center justify-between text-[11px] text-slate-400">
-                                                        <span>Replace Unnamed Sub</span>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => setReplacingSlotId(null)}
-                                                            className="text-sky-400 hover:underline"
-                                                        >
-                                                            Close
-                                                        </button>
-                                                    </div>
-                                                    {availableReplacements.length === 0 ? (
-                                                        <p className="text-xs text-slate-500">
-                                                            No unassigned players or subs available.
-                                                        </p>
-                                                    ) : (
-                                                        <div className="flex flex-wrap gap-1.5">
-                                                            {availableReplacements.map((cand) => (
+                                                            {canEdit && (
                                                                 <button
-                                                                    key={cand.participantId}
                                                                     type="button"
-                                                                    onClick={() =>
-                                                                        handlePickReplacement(slot.slotId, cand)
-                                                                    }
-                                                                    className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white hover:border-sky-400"
+                                                                    onClick={() => handleToggleSlotOut(slot)}
+                                                                    className="mt-2 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-300 hover:border-slate-500 hover:text-white"
                                                                 >
-                                                                    {cand.name}
-                                                                    {cand.isSub ? ' (Sub)' : ''}
+                                                                    {slot.isGhost ? 'Pick Sub' : 'Out'}
                                                                 </button>
-                                                            ))}
+                                                            )}
+
+                                                            {isReplacing && (
+                                                                <div className="mt-2 space-y-1.5 border-t border-slate-800 pt-2">
+                                                                    <div className="flex items-center justify-between text-[10px] text-slate-400">
+                                                                        <span>Replace</span>
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => setReplacingSlotId(null)}
+                                                                            className="text-sky-400 hover:underline"
+                                                                        >
+                                                                            Close
+                                                                        </button>
+                                                                    </div>
+                                                                    {availableReplacements.length === 0 ? (
+                                                                        <p className="text-[11px] text-slate-500">
+                                                                            None available
+                                                                        </p>
+                                                                    ) : (
+                                                                        <div className="flex flex-col gap-1">
+                                                                            {availableReplacements.map((cand) => (
+                                                                                <button
+                                                                                    key={cand.participantId}
+                                                                                    type="button"
+                                                                                    onClick={() =>
+                                                                                        handlePickReplacement(
+                                                                                            slot.slotId,
+                                                                                            cand
+                                                                                        )
+                                                                                    }
+                                                                                    className="truncate rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-left text-[11px] text-white hover:border-sky-400"
+                                                                                >
+                                                                                    {cand.name}
+                                                                                    {cand.isSub ? ' (Sub)' : ''}
+                                                                                </button>
+                                                                            ))}
+                                                                        </div>
+                                                                    )}
+                                                                </div>
+                                                            )}
                                                         </div>
-                                                    )}
-                                                </div>
+                                                    )
+                                                }
                                             )}
                                         </div>
-                                    )
-                                })}
+                                    </div>
+                                ))}
                             </div>
                         </div>
                     )
                 })}
             </div>
 
-            {/* Full Roster Split: Regulars & Subs (44px+ touch targets) */}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <RosterToggleCard
                     title={`Regulars (${regulars.length})`}

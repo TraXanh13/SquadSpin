@@ -30,3 +30,32 @@ export type ParticipantRow = {
     is_active: boolean
     players: Player | null
 }
+
+export type GameRow = {
+    id: string
+    season_group_id: string
+    game_date: string // timestamptz ISO string
+    court_num: number | null
+    game_num: number | null
+    team_id: string | null
+    opponent: string | null
+    is_internal: boolean
+    opponent_team_id: string | null
+}
+
+export type GameRosterRow = {
+    id: string
+    game_id: string
+    player_id: string
+    position: string | null
+    is_sub: boolean
+}
+
+export type SetRow = {
+    id: string
+    game_id: string
+    set_num: number
+    team_score: number
+    opponent_score: number
+    is_complete: boolean
+}
