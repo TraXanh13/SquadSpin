@@ -54,6 +54,35 @@ const ROTATION_6_ZONES = [
     5, 3, 1,
 ] as const
 
+function applyGhostedParticipants(
+    slotsByTeam: Record<string, LineupSlot[]>,
+    ghostedIds: ReadonlySet<string>
+): Record<string, LineupSlot[]> {
+    if (ghostedIds.size === 0) return slotsByTeam
+
+    const next: Record<string, LineupSlot[]> = {}
+    for (const [teamId, list] of Object.entries(slotsByTeam)) {
+        next[teamId] = list.map((slot) => {
+            if (!slot.participantId || !ghostedIds.has(slot.participantId)) {
+                return slot
+            }
+            const courtPos = getCourtPositions(false).find((p) => p.zone === slot.zone)
+            return {
+                ...slot,
+                isGhost: true,
+                isAvailable: false,
+                participantId: null,
+                playerId: null,
+                name: 'Unnamed Sub',
+                position: courtPos?.label ?? slot.position,
+                isFemale: false,
+                isSub: true,
+            }
+        })
+    }
+    return next
+}
+
 export function ShufflePanel({
     groupName,
     teams,
@@ -64,6 +93,7 @@ export function ShufflePanel({
     canEdit,
 }: ShufflePanelProps) {
     const [checkedInIds, setCheckedInIds] = useState<Record<string, boolean>>({})
+    const [ghostedIdsByDate, setGhostedIdsByDate] = useState<Record<string, string[]>>({})
     const [lineupsByDate, setLineupsByDate] = useState<
         Record<string, Record<string, LineupSlot[]>>
     >({})
@@ -151,21 +181,24 @@ export function ShufflePanel({
     )
 
     const buildBalancedSlots = useCallback(
-        (weekSeed: number) => {
+        (weekSeed: number, ghostedIds: ReadonlySet<string> = new Set()) => {
             if (teamIds.length === 0) return {}
-            return balanceTeams(candidates, {
+            const drafted = balanceTeams(candidates, {
                 teamIds,
                 weekNumber: weekSeed,
                 minFemalesPerTeam: 2,
                 includeLibero: false,
+                regularsOnly: true,
             }).slotsByTeam
+            return applyGhostedParticipants(drafted, ghostedIds)
         },
         [candidates, teamIds]
     )
 
     function handleShuffleActiveDay() {
         if (!activeDateKey || teamIds.length === 0) return
-        const nextSlots = buildBalancedSlots(activeIndex + 1)
+        const ghostedSet = new Set(ghostedIdsByDate[activeDateKey] ?? [])
+        const nextSlots = buildBalancedSlots(activeIndex + 1, ghostedSet)
         setLineupsByDate((prev) => ({ ...prev, [activeDateKey]: nextSlots }))
         setSelectedSlotId(null)
         setReplacingSlotId(null)
@@ -202,9 +235,11 @@ export function ShufflePanel({
             setRosterByGameId(grouped)
 
             setLineupsByDate((prev) => {
+                const ghostedSet = new Set(ghostedIdsByDate[dateKey] ?? [])
+
                 if (prev[dateKey] && data.length === 0) return prev
 
-                const baseSlots = prev[dateKey] ?? buildBalancedSlots(activeIndex + 1)
+                const baseSlots = prev[dateKey] ?? buildBalancedSlots(activeIndex + 1, ghostedSet)
                 if (data.length === 0) {
                     return { ...prev, [dateKey]: baseSlots }
                 }
@@ -238,14 +273,17 @@ export function ShufflePanel({
                     hydrated[team.id] = hydrateTeamSlotsFromRows(existing, savedRows, candidates)
                 }
 
-                return { ...prev, [dateKey]: hydrated }
+                return {
+                    ...prev,
+                    [dateKey]: applyGhostedParticipants(hydrated, ghostedSet),
+                }
             })
         })
 
         return () => {
             cancelled = true
         }
-    }, [currentBucket, activeIndex, teamIds, candidates, teams, buildBalancedSlots])
+    }, [currentBucket, activeIndex, teamIds, candidates, teams, buildBalancedSlots, ghostedIdsByDate])
 
     const { femaleCountsByTeam, warnings } = useMemo(
         () => getFemaleWarnings(slotsByTeam, 2),
@@ -276,28 +314,22 @@ export function ShufflePanel({
         setCheckedInIds((prev) => ({ ...prev, [participantId]: nextChecked }))
         setSaveStatus(null)
 
-        if (!nextChecked) {
-            updateActiveSlots((prev) => {
-                const next: Record<string, LineupSlot[]> = {}
-                for (const [teamId, list] of Object.entries(prev)) {
-                    next[teamId] = list.map((slot) => {
-                        if (slot.participantId !== participantId) return slot
-                        const courtPos = getCourtPositions(false).find((p) => p.zone === slot.zone)
-                        return {
-                            ...slot,
-                            isGhost: true,
-                            isAvailable: false,
-                            participantId: null,
-                            playerId: null,
-                            name: 'Unnamed Sub',
-                            position: courtPos?.label ?? slot.position,
-                            isFemale: false,
-                            isSub: true,
-                        }
-                    })
+        if (activeDateKey) {
+            setGhostedIdsByDate((prev) => {
+                const current = new Set(prev[activeDateKey] ?? [])
+                if (nextChecked) {
+                    current.delete(participantId)
+                } else {
+                    current.add(participantId)
                 }
-                return next
+                return { ...prev, [activeDateKey]: Array.from(current) }
             })
+        }
+
+        if (!nextChecked) {
+            updateActiveSlots((prev) =>
+                applyGhostedParticipants(prev, new Set([participantId]))
+            )
         }
     }
 
@@ -323,7 +355,15 @@ export function ShufflePanel({
             return
         }
         if (slot.participantId) {
-            setCheckedInIds((prev) => ({ ...prev, [slot.participantId!]: false }))
+            const pid = slot.participantId
+            setCheckedInIds((prev) => ({ ...prev, [pid]: false }))
+            if (activeDateKey) {
+                setGhostedIdsByDate((prev) => {
+                    const current = new Set(prev[activeDateKey] ?? [])
+                    current.add(pid)
+                    return { ...prev, [activeDateKey]: Array.from(current) }
+                })
+            }
         }
         updateActiveSlots((prev) => setSlotAttendance(prev, slot.slotId, false))
         if (selectedSlotId === slot.slotId) setSelectedSlotId(null)
@@ -332,6 +372,13 @@ export function ShufflePanel({
 
     function handlePickReplacement(slotId: string, candidate: RosterCandidate) {
         setCheckedInIds((prev) => ({ ...prev, [candidate.participantId]: true }))
+        if (activeDateKey) {
+            setGhostedIdsByDate((prev) => {
+                const current = new Set(prev[activeDateKey] ?? [])
+                current.delete(candidate.participantId)
+                return { ...prev, [activeDateKey]: Array.from(current) }
+            })
+        }
         updateActiveSlots((prev) => assignReplacementToSlot(prev, slotId, candidate))
         setReplacingSlotId(null)
         setSaveStatus(null)

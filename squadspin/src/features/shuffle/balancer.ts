@@ -68,6 +68,7 @@ export type BalanceOptions = {
     weekNumber?: number
     minFemalesPerTeam?: number
     includeLibero?: boolean
+    regularsOnly?: boolean
     rng?: () => number
 }
 
@@ -166,6 +167,7 @@ export function balanceTeams(
         weekNumber = 1,
         minFemalesPerTeam = 2,
         includeLibero = false,
+        regularsOnly = false,
         rng = Math.random,
     } = options
 
@@ -182,17 +184,21 @@ export function balanceTeams(
     const teamSize = courtPositions.length
     const totalCapacity = teamIds.length * teamSize
 
-    const activePool = candidates.filter((c) => c.isCheckedIn)
-    const orderedPool = [
-        ...shuffleWithRng(
-            activePool.filter((c) => !c.isSub),
-            rng
-        ),
-        ...shuffleWithRng(
-            activePool.filter((c) => c.isSub),
-            rng
-        ),
-    ]
+    const activePool = candidates.filter(
+        (c) => c.isCheckedIn && (!regularsOnly || !c.isSub)
+    )
+    const orderedPool = regularsOnly
+        ? shuffleWithRng(activePool, rng)
+        : [
+            ...shuffleWithRng(
+                activePool.filter((c) => !c.isSub),
+                rng
+            ),
+            ...shuffleWithRng(
+                activePool.filter((c) => c.isSub),
+                rng
+            ),
+        ]
 
     const selected = orderedPool.slice(0, totalCapacity)
     const bench = orderedPool.slice(totalCapacity)

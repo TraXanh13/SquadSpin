@@ -422,8 +422,8 @@ export function GameDetailPage({
                             type="button"
                             onClick={() => setEditingGame((v) => !v)}
                             className={`rounded-xl border px-3 py-2 text-xs font-semibold ${editingGame
-                                    ? 'border-amber-400 bg-amber-500/20 text-amber-200'
-                                    : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-500'
+                                ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                                : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-500'
                                 }`}
                         >
                             Edit
@@ -579,8 +579,8 @@ export function GameDetailPage({
                     <div className="flex items-center gap-2">
                         <span
                             className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${activeFemaleCount >= 2
-                                    ? 'bg-emerald-500/15 text-emerald-300'
-                                    : 'bg-amber-500/20 text-amber-300'
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-amber-500/20 text-amber-300'
                                 }`}
                         >
                             2♀ Min: {activeFemaleCount >= 2 ? '✓' : '!'} ({activeFemaleCount}/2)
@@ -615,10 +615,10 @@ export function GameDetailPage({
                                 type="button"
                                 onClick={() => handleSlotTap(slot)}
                                 className={`flex min-h-[68px] flex-col items-center justify-center rounded-xl border p-2 text-center transition ${isSelected
-                                        ? 'border-sky-400 bg-sky-500/20 ring-1 ring-sky-400'
-                                        : slot.isGhost
-                                            ? 'border-dashed border-amber-500/40 bg-slate-950/70'
-                                            : 'border-slate-700/80 bg-slate-950 hover:border-slate-500'
+                                    ? 'border-sky-400 bg-sky-500/20 ring-1 ring-sky-400'
+                                    : slot.isGhost
+                                        ? 'border-dashed border-amber-500/40 bg-slate-950/70'
+                                        : 'border-slate-700/80 bg-slate-950 hover:border-slate-500'
                                     }`}
                             >
                                 <span className="text-[10px] font-semibold text-slate-400">
@@ -650,8 +650,8 @@ export function GameDetailPage({
                                 type="button"
                                 onClick={() => onSelectGame(g)}
                                 className={`rounded-lg border px-3 py-1 text-xs font-semibold ${isCurrent
-                                        ? 'border-sky-400 bg-sky-500/20 text-white'
-                                        : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-white'
+                                    ? 'border-sky-400 bg-sky-500/20 text-white'
+                                    : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-white'
                                     }`}
                             >
                                 G{g.game_num ?? 1}
@@ -669,13 +669,30 @@ export function GameDetailPage({
                 </div>
 
                 <div className="space-y-2.5 rounded-2xl border border-slate-800 bg-slate-900/70 p-3.5">
+                    {/* Row 1: Time & Court meta */}
                     <div className="flex items-center justify-between text-[11px] text-slate-400">
                         <span>
                             {formatTime(game.game_date)}
                             {game.court_num ? ` · Court ${game.court_num}` : ''}
                         </span>
-                        <span className="font-semibold text-sky-300">{teamLabel}</span>
-                        <span className="font-semibold text-slate-300">{opponentLabel}</span>
+                        <span className="text-[10px] uppercase tracking-wider text-slate-500">
+                            Set Scores
+                        </span>
+                    </div>
+
+                    {/* Row 2: Aligned column headers matching each set row */}
+                    <div className="grid grid-cols-[2.25rem_minmax(0,1fr)_auto_minmax(0,1fr)_3.25rem] items-center gap-1.5 px-2.5 text-[10px] font-semibold uppercase tracking-wider">
+                        <span className="text-slate-500">Set</span>
+                        <span className="truncate text-center text-sky-300" title={teamLabel}>
+                            {teamLabel}
+                        </span>
+                        <span className="w-5 text-center text-slate-600" aria-hidden="true">
+                            ·
+                        </span>
+                        <span className="truncate text-center text-slate-300" title={opponentLabel}>
+                            {opponentLabel}
+                        </span>
+                        <span className="text-right text-slate-400">Complete</span>
                     </div>
 
                     {sets.map((s, idx) => {
@@ -683,63 +700,61 @@ export function GameDetailPage({
                         return (
                             <div
                                 key={setKey}
-                                className="flex items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-slate-950/80 px-2.5 py-2"
+                                className="grid grid-cols-[2.25rem_minmax(0,1fr)_auto_minmax(0,1fr)_3.25rem] items-center gap-1.5 rounded-xl border border-slate-800/80 bg-slate-950/80 px-2.5 py-2"
                             >
-                                <span className="w-7 text-xs font-semibold text-slate-400">
+                                <span className="text-xs font-semibold text-slate-400">
                                     S{s.set_num}
                                 </span>
 
-                                <div className="flex items-center gap-1">
+                                <div className="flex items-center justify-center gap-1">
                                     <button
                                         type="button"
                                         onClick={() => adjustSetScore(setKey, 'team', -1)}
-                                        className="h-7 w-7 rounded-lg border border-slate-700 bg-slate-900 text-xs hover:bg-slate-800"
+                                        className="h-7 w-7 shrink-0 rounded-lg border border-slate-700 bg-slate-900 text-xs hover:bg-slate-800"
                                     >
                                         -
                                     </button>
-                                    <span className="w-7 text-center text-sm font-bold tabular-nums">
+                                    <span className="w-6 text-center text-sm font-bold tabular-nums">
                                         {s.team_points}
                                     </span>
                                     <button
                                         type="button"
                                         onClick={() => adjustSetScore(setKey, 'team', 1)}
-                                        className="h-7 w-7 rounded-lg border border-slate-700 bg-slate-900 text-xs hover:bg-slate-800"
+                                        className="h-7 w-7 shrink-0 rounded-lg border border-slate-700 bg-slate-900 text-xs hover:bg-slate-800"
                                     >
                                         +
                                     </button>
                                 </div>
 
-                                <span className="text-[11px] text-slate-500">vs</span>
+                                <span className="w-5 text-center text-[11px] text-slate-500">vs</span>
 
-                                <div className="flex items-center gap-1">
+                                <div className="flex items-center justify-center gap-1">
                                     <button
                                         type="button"
                                         onClick={() => adjustSetScore(setKey, 'opp', -1)}
-                                        className="h-7 w-7 rounded-lg border border-slate-700 bg-slate-900 text-xs hover:bg-slate-800"
+                                        className="h-7 w-7 shrink-0 rounded-lg border border-slate-700 bg-slate-900 text-xs hover:bg-slate-800"
                                     >
                                         -
                                     </button>
-                                    <span className="w-7 text-center text-sm font-bold tabular-nums">
+                                    <span className="w-6 text-center text-sm font-bold tabular-nums">
                                         {s.opponent_points}
                                     </span>
                                     <button
                                         type="button"
                                         onClick={() => adjustSetScore(setKey, 'opp', 1)}
-                                        className="h-7 w-7 rounded-lg border border-slate-700 bg-slate-900 text-xs hover:bg-slate-800"
+                                        className="h-7 w-7 shrink-0 rounded-lg border border-slate-700 bg-slate-900 text-xs hover:bg-slate-800"
                                     >
                                         +
                                     </button>
                                 </div>
 
-                                <button
-                                    type="button"
-                                    role="switch"
-                                    aria-checked={s.is_complete}
-                                    onClick={() => toggleSetComplete(setKey)}
-                                    className="flex items-center gap-1.5 text-[11px] text-slate-300"
-                                >
-                                    <span className="hidden sm:inline">Complete</span>
-                                    <span
+                                <div className="flex justify-end">
+                                    <button
+                                        type="button"
+                                        role="switch"
+                                        aria-label={`Mark set ${s.set_num} complete`}
+                                        aria-checked={s.is_complete}
+                                        onClick={() => toggleSetComplete(setKey)}
                                         className={`inline-flex h-5 w-9 items-center rounded-full p-0.5 transition ${s.is_complete ? 'bg-emerald-500' : 'bg-slate-700'
                                             }`}
                                     >
@@ -747,8 +762,8 @@ export function GameDetailPage({
                                             className={`h-4 w-4 rounded-full bg-slate-950 transition ${s.is_complete ? 'translate-x-4' : 'translate-x-0'
                                                 }`}
                                         />
-                                    </span>
-                                </button>
+                                    </button>
+                                </div>
                             </div>
                         )
                     })}
